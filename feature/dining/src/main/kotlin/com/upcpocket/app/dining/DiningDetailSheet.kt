@@ -12,6 +12,8 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -21,30 +23,39 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.ChevronLeft
-import androidx.compose.material.icons.rounded.ChevronRight
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Favorite
 import androidx.compose.material.icons.rounded.FavoriteBorder
+import androidx.compose.material.icons.rounded.KeyboardArrowDown
+import androidx.compose.material.icons.rounded.KeyboardArrowUp
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.SheetValue
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.VerticalDivider
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -59,8 +70,10 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.upcpocket.app.ui.components.CampusFilterChip
 import com.upcpocket.app.ui.components.GlassCard
+import com.upcpocket.app.ui.components.GlassModalBottomSheet
 import com.upcpocket.app.ui.components.GlassOutlinedTextField
 import com.upcpocket.app.ui.icons.CampusIcons
+import kotlinx.coroutines.launch
 import java.util.Locale
 
 @Composable
@@ -98,10 +111,11 @@ fun DiningRemoteImage(
     }
 }
 
-@OptIn(ExperimentalLayoutApi::class)
+@OptIn(ExperimentalLayoutApi::class, ExperimentalMaterial3Api::class)
 @Composable
 fun DiningStallDetailDialog(
     stall: DiningStall,
+    stalls: List<DiningStall> = listOf(stall),
     detail: DiningStallDetail?,
     detailLoading: Boolean,
     reviews: List<DiningReview>,
@@ -109,12 +123,14 @@ fun DiningStallDetailDialog(
     hasMoreReviews: Boolean,
     reviewSort: DiningReviewSort,
     isFavorite: Boolean,
+    favoriteIds: Set<String> = if (isFavorite) setOf(stall.id) else emptySet(),
     currentUser: DiningUser?,
     imageLoader: DiningImageLoader,
     onDismiss: () -> Unit,
-    onPrevStall: (() -> Unit)?,
-    onNextStall: (() -> Unit)?,
-    onToggleFavorite: () -> Unit,
+    onSelectStall: (String) -> Unit = {},
+    onPrevStall: (() -> Unit)? = null,
+    onNextStall: (() -> Unit)? = null,
+    onToggleFavorite: (String) -> Unit,
     onSortChange: (DiningReviewSort) -> Unit,
     onLoadMoreReviews: () -> Unit,
     onWriteReview: () -> Unit,
@@ -127,104 +143,387 @@ fun DiningStallDetailDialog(
     var reportingReview by remember { mutableStateOf<DiningReview?>(null) }
     var deletingReview by remember { mutableStateOf<DiningReview?>(null) }
 
-    val coverUrl = detail?.coverPhotoUrl?.ifBlank { stall.coverPhotoUrl } ?: stall.coverPhotoUrl
-    val fullName = detail?.fullName?.ifBlank { stall.fullName.ifBlank { stall.shortName } }
-        ?: stall.fullName.ifBlank { stall.shortName }
-    val dishes = detail?.dishes?.ifEmpty { stall.dishes } ?: stall.dishes
-    val avgScore = detail?.avgScore ?: stall.avgScore
-    val avgTaste = detail?.avgTaste ?: stall.avgTaste
-    val avgValue = detail?.avgValue ?: stall.avgValue
-    val avgSpeed = detail?.avgSpeed ?: stall.avgSpeed
-    val reviewCount = detail?.reviewCount ?: stall.reviewCount
-    val summary = detail?.summary?.ifBlank { stall.summary } ?: stall.summary
-    val myActiveReview = reviews.firstOrNull { it.isMine }
+    val pagerStalls = remember(stalls, stall.id) {
+        if (stalls.any { it.id == stall.id }) stalls else listOf(stall)
+    }
+    val initialPage = remember(pagerStalls, stall.id) {
+        pagerStalls.indexOfFirst { it.id == stall.id }.coerceAtLeast(0)
+    }
+    val pagerState = rememberPagerState(initialPage = initialPage, pageCount = { pagerStalls.size })
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = false)
+    val scope = rememberCoroutineScope()
 
-    Dialog(
+    // Sync external active stall changes (e.g. jump from account reviews) into pager.
+    LaunchedEffect(stall.id, pagerStalls) {
+        val target = pagerStalls.indexOfFirst { it.id == stall.id }
+        if (target >= 0 && target != pagerState.currentPage && !pagerState.isScrollInProgress) {
+            pagerState.animateScrollToPage(target)
+        }
+    }
+
+    // Sync horizontal swipe gestures back to DiningService without resetting sheet detent.
+    LaunchedEffect(pagerState.settledPage, pagerStalls) {
+        val settled = pagerStalls.getOrNull(pagerState.settledPage) ?: return@LaunchedEffect
+        if (settled.id != stall.id) {
+            onSelectStall(settled.id)
+        }
+    }
+
+    val currentPageStall = pagerStalls.getOrNull(pagerState.currentPage) ?: stall
+    val currentAccent = categoryAccentColor(currentPageStall.category)
+    val isExpanded = sheetState.targetValue == SheetValue.Expanded || sheetState.currentValue == SheetValue.Expanded
+    val currentFav = currentPageStall.id in favoriteIds || (currentPageStall.id == stall.id && isFavorite)
+
+    val toggleSheetExpand: () -> Unit = {
+        scope.launch {
+            if (isExpanded) sheetState.partialExpand() else sheetState.expand()
+        }
+    }
+
+    GlassModalBottomSheet(
         onDismissRequest = onDismiss,
-        properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false),
+        sheetState = sheetState,
+        skipPartiallyExpanded = false,
+        shape = RoundedCornerShape(topStart = 26.dp, topEnd = 26.dp),
     ) {
-        Surface(
-            modifier = Modifier.fillMaxSize(),
-            color = MaterialTheme.colorScheme.surface,
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .fillMaxHeight(0.92f),
         ) {
-            Column(
+            // Apple-style compact grab header: tap title area to toggle mid <-> full height.
+            Row(
                 modifier = Modifier
-                    .fillMaxSize()
-                    .safeDrawingPadding(),
+                    .fillMaxWidth()
+                    .clickable(onClick = toggleSheetExpand)
+                    .padding(start = 18.dp, end = 12.dp, bottom = 10.dp),
+                verticalAlignment = Alignment.Top,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                // Header bar with prev/next stall switchers.
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 8.dp, vertical = 6.dp),
-                    verticalAlignment = Alignment.CenterVertically,
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
-                    IconButton(onClick = onDismiss) {
-                        Icon(CampusIcons.AutoMirrored.Filled.ArrowBack, contentDescription = "关闭")
-                    }
-                    Column(modifier = Modifier.weight(1f)) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
                         Text(
-                            text = "${stall.code} · ${stall.shortName}",
-                            style = MaterialTheme.typography.titleMedium,
-                            fontWeight = FontWeight.SemiBold,
+                            text = currentPageStall.code,
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = Color.White,
+                            modifier = Modifier
+                                .background(currentAccent, RoundedCornerShape(999.dp))
+                                .padding(horizontal = 9.dp, vertical = 2.dp),
+                        )
+                        Text(
+                            text = currentPageStall.zone.ifBlank { diningCategoryLabel(currentPageStall.category) },
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier
+                                .background(
+                                    MaterialTheme.colorScheme.surfaceContainerHighest,
+                                    RoundedCornerShape(999.dp),
+                                )
+                                .padding(horizontal = 8.dp, vertical = 2.dp),
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
-                        Text(
-                            text = stall.zone.ifBlank { diningCategoryLabel(stall.category) },
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
+                        if (pagerStalls.size > 1) {
+                            Text(
+                                text = "${pagerState.currentPage + 1}/${pagerStalls.size} · 左右滑切窗",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.78f),
+                                maxLines = 1,
+                            )
+                        }
                     }
-                    IconButton(onClick = { onPrevStall?.invoke() }, enabled = onPrevStall != null) {
-                        Icon(Icons.Rounded.ChevronLeft, contentDescription = "上一档口")
-                    }
-                    IconButton(onClick = { onNextStall?.invoke() }, enabled = onNextStall != null) {
-                        Icon(Icons.Rounded.ChevronRight, contentDescription = "下一档口")
-                    }
-                    FavoriteStarButton(isFavorite = isFavorite, onClick = onToggleFavorite)
+                    Text(
+                        text = currentPageStall.fullName.ifBlank { currentPageStall.shortName },
+                        style = MaterialTheme.typography.titleLarge,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
                 }
+
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Surface(
+                        onClick = toggleSheetExpand,
+                        shape = CircleShape,
+                        color = MaterialTheme.colorScheme.surfaceContainerHighest,
+                        modifier = Modifier.size(34.dp),
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(
+                                imageVector = if (isExpanded) Icons.Rounded.KeyboardArrowDown else Icons.Rounded.KeyboardArrowUp,
+                                contentDescription = if (isExpanded) "收起到半屏" else "展开全屏",
+                                modifier = Modifier.size(20.dp),
+                            )
+                        }
+                    }
+                    FavoriteStarButton(
+                        isFavorite = currentFav,
+                        onClick = { onToggleFavorite(currentPageStall.id) },
+                    )
+                    Surface(
+                        onClick = onDismiss,
+                        shape = CircleShape,
+                        color = MaterialTheme.colorScheme.surfaceContainerHighest,
+                        modifier = Modifier.size(34.dp),
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(
+                                imageVector = Icons.Rounded.Close,
+                                contentDescription = "关闭",
+                                modifier = Modifier.size(18.dp),
+                            )
+                        }
+                    }
+                }
+            }
+
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f))
+
+            HorizontalPager(
+                state = pagerState,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f),
+                key = { pagerStalls[it].id },
+            ) { page ->
+                val pageStall = pagerStalls[page]
+                val isCurrentLoaded = pageStall.id == stall.id
+                val pageDetail = if (isCurrentLoaded) detail else null
+                val pageDetailLoading = isCurrentLoaded && detailLoading
+                val pageReviews = if (isCurrentLoaded) reviews else emptyList()
+                val pageReviewsLoading = isCurrentLoaded && reviewsLoading
+                val pageHasMore = isCurrentLoaded && hasMoreReviews
+
+                val coverUrl = pageDetail?.coverPhotoUrl?.ifBlank { pageStall.coverPhotoUrl } ?: pageStall.coverPhotoUrl
+                val fullName = pageDetail?.fullName?.ifBlank { pageStall.fullName.ifBlank { pageStall.shortName } }
+                    ?: pageStall.fullName.ifBlank { pageStall.shortName }
+                val dishes = pageDetail?.dishes?.ifEmpty { pageStall.dishes } ?: pageStall.dishes
+                val avgScore = pageDetail?.avgScore ?: pageStall.avgScore
+                val avgTaste = pageDetail?.avgTaste ?: pageStall.avgTaste
+                val avgValue = pageDetail?.avgValue ?: pageStall.avgValue
+                val avgSpeed = pageDetail?.avgSpeed ?: pageStall.avgSpeed
+                val reviewCount = pageDetail?.reviewCount ?: pageStall.reviewCount
+                val summary = pageDetail?.summary?.ifBlank { pageStall.summary } ?: pageStall.summary
+                val myActiveReview = pageReviews.firstOrNull { it.isMine }
+                val prevStall = pagerStalls.getOrNull(page - 1)
+                val nextStall = pagerStalls.getOrNull(page + 1)
 
                 LazyColumn(
                     modifier = Modifier.fillMaxSize(),
-                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
+                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
                     verticalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
-                    item(key = "cover", contentType = "cover") {
-                        DiningRemoteImage(
-                            relativePath = coverUrl,
-                            imageLoader = imageLoader,
-                            maxEdgePx = 1080,
-                            contentDescription = fullName,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(200.dp)
-                                .clip(RoundedCornerShape(18.dp))
-                                .clickable(enabled = coverUrl.isNotBlank()) { previewPhotoUrl = coverUrl },
-                        )
-                    }
-
-                    item(key = "info", contentType = "info") {
-                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                            Text(
-                                text = fullName,
-                                style = MaterialTheme.typography.titleLarge,
-                                fontWeight = FontWeight.Bold,
-                            )
-                            if (summary.isNotBlank()) {
-                                Text(
-                                    text = summary,
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
-                            }
-                            if (detailLoading) {
-                                LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                    // Apple-style 3-column summary stats row.
+                    item(key = "stats_${pageStall.id}", contentType = "stats") {
+                        Surface(
+                            shape = RoundedCornerShape(14.dp),
+                            color = MaterialTheme.colorScheme.surfaceContainerLow,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 14.dp, vertical = 11.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceEvenly,
+                            ) {
+                                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                    Text(
+                                        text = if (avgScore != null && reviewCount > 0) {
+                                            String.format(Locale.US, "%.1f ★", avgScore)
+                                        } else {
+                                            "暂无评分"
+                                        },
+                                        style = MaterialTheme.typography.titleMedium,
+                                        fontWeight = FontWeight.Bold,
+                                        color = if (reviewCount > 0) Color(0xFFD97706) else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                    Text(
+                                        text = if (reviewCount > 0) "$reviewCount 条食评" else "期待首评",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                                VerticalDivider(modifier = Modifier.height(26.dp))
+                                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                    Text(
+                                        text = if (pageStall.refPrice > 0) "¥${pageStall.refPrice}" else "—",
+                                        style = MaterialTheme.typography.titleMedium,
+                                        fontWeight = FontWeight.Bold,
+                                    )
+                                    Text(
+                                        text = "学生人均",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                                VerticalDivider(modifier = Modifier.height(26.dp))
+                                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                    Text(
+                                        text = when (pageStall.category.uppercase()) {
+                                            "EMPTY" -> "暂空"
+                                            "CLOSED" -> "暂闭"
+                                            else -> "营业中"
+                                        },
+                                        style = MaterialTheme.typography.titleMedium,
+                                        fontWeight = FontWeight.Bold,
+                                        color = categoryAccentColor(pageStall.category),
+                                    )
+                                    Text(
+                                        text = diningCategoryLabel(pageStall.category),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
                             }
                         }
                     }
 
-                    item(key = "scores", contentType = "scores") {
+                    // 16:10 hero cover photo with frosted caption pill.
+                    item(key = "cover_${pageStall.id}", contentType = "cover") {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .aspectRatio(16f / 10f)
+                                .clip(RoundedCornerShape(16.dp))
+                                .clickable(enabled = coverUrl.isNotBlank()) { previewPhotoUrl = coverUrl },
+                        ) {
+                            DiningRemoteImage(
+                                relativePath = coverUrl,
+                                imageLoader = imageLoader,
+                                maxEdgePx = 1080,
+                                contentDescription = fullName,
+                                modifier = Modifier.fillMaxSize(),
+                            )
+                            Text(
+                                text = "现场实拍 · ${pageStall.code}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = Color.White,
+                                modifier = Modifier
+                                    .align(Alignment.BottomStart)
+                                    .padding(10.dp)
+                                    .background(Color.Black.copy(alpha = 0.56f), RoundedCornerShape(999.dp))
+                                    .padding(horizontal = 10.dp, vertical = 4.dp),
+                            )
+                        }
+                    }
+
+                    if (summary.isNotBlank() || pageDetailLoading) {
+                        item(key = "info_${pageStall.id}", contentType = "info") {
+                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                if (summary.isNotBlank()) {
+                                    Surface(
+                                        shape = RoundedCornerShape(14.dp),
+                                        color = MaterialTheme.colorScheme.surfaceContainerLow,
+                                        modifier = Modifier.fillMaxWidth(),
+                                    ) {
+                                        Text(
+                                            text = summary,
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                                        )
+                                    }
+                                }
+                                if (pageDetailLoading) {
+                                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                                }
+                            }
+                        }
+                    }
+
+                    // Quick expand hint button when in half-screen detent.
+                    if (!isExpanded) {
+                        item(key = "expand_cta_${pageStall.id}", contentType = "expand_cta") {
+                            Surface(
+                                onClick = toggleSheetExpand,
+                                shape = RoundedCornerShape(12.dp),
+                                color = MaterialTheme.colorScheme.primary.copy(alpha = 0.11f),
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(vertical = 9.dp),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Text(
+                                        text = "上拉或点击展开全屏 · 查看完整菜单与同学评价 ⌃",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = MaterialTheme.colorScheme.primary,
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    // Reference menu list.
+                    if (dishes.isNotEmpty()) {
+                        item(key = "dishes_${pageStall.id}", contentType = "dishes") {
+                            GlassCard(Modifier.fillMaxWidth()) {
+                                Column(
+                                    modifier = Modifier.padding(14.dp),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    Text(
+                                        "招牌菜品与参考价",
+                                        style = MaterialTheme.typography.titleSmall,
+                                        fontWeight = FontWeight.SemiBold,
+                                    )
+                                    dishes.forEachIndexed { idx, d ->
+                                        if (idx > 0) {
+                                            HorizontalDivider(
+                                                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f),
+                                            )
+                                        }
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            verticalAlignment = Alignment.Top,
+                                        ) {
+                                            Column(modifier = Modifier.weight(1f)) {
+                                                Text(
+                                                    d.name,
+                                                    style = MaterialTheme.typography.bodyMedium,
+                                                    fontWeight = FontWeight.Medium,
+                                                )
+                                                if (d.note.isNotBlank()) {
+                                                    Text(
+                                                        d.note,
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                    )
+                                                }
+                                            }
+                                            if (d.priceText.isNotBlank()) {
+                                                Spacer(Modifier.width(8.dp))
+                                                Text(
+                                                    d.priceText,
+                                                    style = MaterialTheme.typography.labelLarge,
+                                                    color = MaterialTheme.colorScheme.primary,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Multi-dimension score bars + Write review CTA.
+                    item(key = "scores_${pageStall.id}", contentType = "scores") {
                         GlassCard(Modifier.fillMaxWidth()) {
                             Column(
                                 modifier = Modifier.padding(14.dp),
@@ -237,14 +536,9 @@ fun DiningStallDetailDialog(
                                 ) {
                                     Column {
                                         Text(
-                                            text = if (avgScore != null && reviewCount > 0) {
-                                                String.format(Locale.US, "%.1f", avgScore)
-                                            } else {
-                                                "暂无评分"
-                                            },
-                                            style = MaterialTheme.typography.headlineMedium,
-                                            fontWeight = FontWeight.Bold,
-                                            color = if (reviewCount > 0) Color(0xFFD97706) else MaterialTheme.colorScheme.onSurfaceVariant,
+                                            text = "多维评分",
+                                            style = MaterialTheme.typography.titleSmall,
+                                            fontWeight = FontWeight.SemiBold,
                                         )
                                         Text(
                                             text = if (reviewCount > 0) "共 $reviewCount 条真实同学评价" else "欢迎写下第一条真实评价",
@@ -274,47 +568,7 @@ fun DiningStallDetailDialog(
                         }
                     }
 
-                    if (dishes.isNotEmpty()) {
-                        item(key = "dishes", contentType = "dishes") {
-                            GlassCard(Modifier.fillMaxWidth()) {
-                                Column(
-                                    modifier = Modifier.padding(14.dp),
-                                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                                ) {
-                                    Text("参考菜单", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
-                                    dishes.forEach { d ->
-                                        Row(
-                                            modifier = Modifier.fillMaxWidth(),
-                                            horizontalArrangement = Arrangement.SpaceBetween,
-                                            verticalAlignment = Alignment.Top,
-                                        ) {
-                                            Column(modifier = Modifier.weight(1f)) {
-                                                Text(d.name, style = MaterialTheme.typography.bodyMedium)
-                                                if (d.note.isNotBlank()) {
-                                                    Text(
-                                                        d.note,
-                                                        style = MaterialTheme.typography.labelSmall,
-                                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                                    )
-                                                }
-                                            }
-                                            if (d.priceText.isNotBlank()) {
-                                                Spacer(Modifier.width(8.dp))
-                                                Text(
-                                                    d.priceText,
-                                                    style = MaterialTheme.typography.labelLarge,
-                                                    color = MaterialTheme.colorScheme.primary,
-                                                    fontWeight = FontWeight.SemiBold,
-                                                )
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    item(key = "review_header", contentType = "review_header") {
+                    item(key = "review_header_${pageStall.id}", contentType = "review_header") {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             verticalAlignment = Alignment.CenterVertically,
@@ -333,10 +587,16 @@ fun DiningStallDetailDialog(
                         }
                     }
 
-                    if (reviews.isEmpty() && !reviewsLoading) {
-                        item(key = "reviews_empty", contentType = "empty") {
+                    if (!isCurrentLoaded) {
+                        item(key = "reviews_sync_${pageStall.id}", contentType = "loading") {
+                            Box(Modifier.fillMaxWidth().padding(16.dp), contentAlignment = Alignment.Center) {
+                                CircularProgressIndicator(modifier = Modifier.size(22.dp))
+                            }
+                        }
+                    } else if (pageReviews.isEmpty() && !pageReviewsLoading) {
+                        item(key = "reviews_empty_${pageStall.id}", contentType = "empty") {
                             Box(
-                                modifier = Modifier.fillMaxWidth().padding(vertical = 28.dp),
+                                modifier = Modifier.fillMaxWidth().padding(vertical = 24.dp),
                                 contentAlignment = Alignment.Center,
                             ) {
                                 Text(
@@ -348,7 +608,7 @@ fun DiningStallDetailDialog(
                         }
                     } else {
                         items(
-                            items = reviews,
+                            items = pageReviews,
                             key = { it.id },
                             contentType = { "review" },
                         ) { review ->
@@ -364,14 +624,14 @@ fun DiningStallDetailDialog(
                         }
                     }
 
-                    if (reviewsLoading) {
-                        item(key = "reviews_loading", contentType = "loading") {
+                    if (pageReviewsLoading) {
+                        item(key = "reviews_loading_${pageStall.id}", contentType = "loading") {
                             Box(Modifier.fillMaxWidth().padding(16.dp), contentAlignment = Alignment.Center) {
                                 CircularProgressIndicator(modifier = Modifier.size(24.dp))
                             }
                         }
-                    } else if (hasMoreReviews) {
-                        item(key = "reviews_more", contentType = "more") {
+                    } else if (pageHasMore) {
+                        item(key = "reviews_more_${pageStall.id}", contentType = "more") {
                             OutlinedButton(
                                 onClick = onLoadMoreReviews,
                                 modifier = Modifier.fillMaxWidth(),
@@ -381,7 +641,66 @@ fun DiningStallDetailDialog(
                         }
                     }
 
-                    item(key = "spacer", contentType = "spacer") {
+                    // Bottom adjacent stall switch buttons (smoothly animate pager without collapsing sheet).
+                    if (prevStall != null || nextStall != null) {
+                        item(key = "nav_row_${pageStall.id}", contentType = "nav_row") {
+                            Row(
+                                modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            ) {
+                                if (prevStall != null) {
+                                    Surface(
+                                        onClick = {
+                                            scope.launch { pagerState.animateScrollToPage(page - 1) }
+                                            onPrevStall?.invoke()
+                                        },
+                                        shape = RoundedCornerShape(12.dp),
+                                        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                                        modifier = Modifier.weight(1f).height(42.dp),
+                                    ) {
+                                        Box(
+                                            modifier = Modifier.fillMaxSize().padding(horizontal = 10.dp),
+                                            contentAlignment = Alignment.Center,
+                                        ) {
+                                            Text(
+                                                text = "← ${prevStall.code} ${prevStall.shortName}",
+                                                style = MaterialTheme.typography.labelMedium,
+                                                fontWeight = FontWeight.SemiBold,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                        }
+                                    }
+                                }
+                                if (nextStall != null) {
+                                    Surface(
+                                        onClick = {
+                                            scope.launch { pagerState.animateScrollToPage(page + 1) }
+                                            onNextStall?.invoke()
+                                        },
+                                        shape = RoundedCornerShape(12.dp),
+                                        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                                        modifier = Modifier.weight(1f).height(42.dp),
+                                    ) {
+                                        Box(
+                                            modifier = Modifier.fillMaxSize().padding(horizontal = 10.dp),
+                                            contentAlignment = Alignment.Center,
+                                        ) {
+                                            Text(
+                                                text = "${nextStall.code} ${nextStall.shortName} →",
+                                                style = MaterialTheme.typography.labelMedium,
+                                                fontWeight = FontWeight.SemiBold,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    item(key = "spacer_${pageStall.id}", contentType = "spacer") {
                         Spacer(Modifier.height(24.dp))
                     }
                 }

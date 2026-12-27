@@ -123,7 +123,6 @@ fun DiningScreen(
     }
 
     val activeStall = state.activeStallId?.let { id -> allStalls.firstOrNull { it.id == id } }
-    val activeIdx = activeStall?.let { st -> filteredStalls.indexOfFirst { it.id == st.id } } ?: -1
 
     LodyGlassScaffold(
         containerColor = appScaffoldContainerColor(),
@@ -354,8 +353,16 @@ fun DiningScreen(
     }
 
     if (activeStall != null) {
+        val pagerStalls = remember(filteredStalls, allStalls, activeStall.id, activeStall.floorId) {
+            if (filteredStalls.any { it.id == activeStall.id }) {
+                filteredStalls
+            } else {
+                allStalls.filter { it.floorId == activeStall.floorId }.ifEmpty { listOf(activeStall) }
+            }
+        }
         DiningStallDetailDialog(
             stall = activeStall,
+            stalls = pagerStalls,
             detail = state.activeDetail,
             detailLoading = state.detailLoading,
             reviews = state.reviews,
@@ -363,16 +370,12 @@ fun DiningScreen(
             hasMoreReviews = state.reviewsCursor.isNotBlank(),
             reviewSort = state.reviewSort,
             isFavorite = activeStall.id in state.favoriteStallIds,
+            favoriteIds = state.favoriteStallIds,
             currentUser = state.sessionUser,
             imageLoader = imageLoader,
             onDismiss = service::closeStall,
-            onPrevStall = if (activeIdx > 0) {
-                { scope.launch { service.openStall(filteredStalls[activeIdx - 1].id) } }
-            } else null,
-            onNextStall = if (activeIdx in 0 until filteredStalls.lastIndex) {
-                { scope.launch { service.openStall(filteredStalls[activeIdx + 1].id) } }
-            } else null,
-            onToggleFavorite = { scope.launch { service.toggleFavorite(activeStall.id) } },
+            onSelectStall = { targetId -> scope.launch { service.openStall(targetId) } },
+            onToggleFavorite = { targetId -> scope.launch { service.toggleFavorite(targetId) } },
             onSortChange = { s -> scope.launch { service.switchReviewSort(s) } },
             onLoadMoreReviews = { scope.launch { service.loadMoreReviews() } },
             onWriteReview = {
