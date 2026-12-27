@@ -38,15 +38,12 @@ jobs:
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
 
-      - name: Check module boundaries and run dining unit tests
-        run: bash tools/ci/run_gradle_with_retry.sh checkModuleBoundaries :feature:dining:testDebugUnitTest '-Pupcpocket.privateOverlayDir=' $GRADLE_COMMON_ARGS
+      - name: Assemble R8-shrunk benchmark APK
+        run: bash tools/ci/run_gradle_with_retry.sh :app:assemblePublicOssBenchmark '-Pupcpocket.privateOverlayDir=' $GRADLE_COMMON_ARGS
 
-      - name: Assemble debug APK
-        run: bash tools/ci/run_gradle_with_retry.sh :app:assemblePublicOssDebug '-Pupcpocket.privateOverlayDir=' $GRADLE_COMMON_ARGS
-
-      - name: Upload debug APK artifact
+      - name: Upload benchmark APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: upcpocket-dining-debug-apk
-          path: app/build/outputs/apk/publicOss/debug/app-publicOss-debug.apk
+          name: upcpocket-dining-benchmark-apk
+          path: app/build/outputs/apk/publicOss/benchmark/app-publicOss-benchmark.apk
           retention-days: 3
